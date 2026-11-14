@@ -1,10 +1,10 @@
 # BibleApp — Architecture and Runtime Boundary
 
-**Status date:** 2026-11-08  
+**Status date:** 2026-11-14  
 **Repository:** `kitcosby/BibleApp`  
-**Observed main commit:** `ac66891d346104dc33845e22c80c883e5a58fa6b`
+**Observed main commit:** `cbafdb4d48a749dfa4a5d1f818f3a0ba8b4a76e2`
 
-**Security follow-up — 2026-11-09:** Draft [PR #9](https://github.com/kitcosby/BibleApp/pull/9) now stages a Flask-issued, five-minute HS256 bearer identity for Express, exact-origin CORS, and owner-filtered translation reads/writes. Its Flask issuer is in [bible-project PR #15](https://github.com/kitcosby/bible-project/pull/15); Flask login hardening and Flask route ownership are in PRs #13 and #14. These are unmerged source changes only. The deployed/main behavior remains the sandbox-token baseline described in the historical observations below until the dependency chain is reviewed, merged, configured, and separately deployed. No production secrets or services were changed.
+**Security follow-up — 2026-11-09, RESOLVED 2026-11-12 (see the 2026-11-14 current-status section at the end):** Draft [PR #9](https://github.com/kitcosby/BibleApp/pull/9) staged a Flask-issued, five-minute HS256 bearer identity for Express, exact-origin CORS, and owner-filtered translation reads/writes. Its Flask issuer is in [bible-project PR #15](https://github.com/kitcosby/bible-project/pull/15); Flask login hardening and Flask route ownership are in PRs #13 and #14. At the time those were unmerged source changes only, and the deployed/main behavior remained the sandbox-token baseline described in the historical observations below. The chain has since merged to `main` (implementation commits 2026-11-09; PRs #10, #11, and #12 on 2026-11-12), superseding the sandbox-token baseline for the authoring surface.
 
 This document distinguishes the Replit/Vercel scaffold from the operational BibleApp services. A successful Vercel build proves that the selected frontend package can be built and hosted; it does not prove that the BibleApp experience or its backend dependencies are complete or independently available.
 
@@ -345,7 +345,7 @@ The search implementation is deliberately deferred until the word-variant embedd
 
 The source-backed route inventory and authorization review is maintained in [`docs/api-contract-inventory.md`](./api-contract-inventory.md). It covers the Express API, the existing Lampy Flask corpus/API and legacy UI routes, authoring behavior, and the current identity/ownership gaps.
 
-A critical clarification from direct source inspection: the Express router applies the sandbox-token middleware to the entire `/api/bible/*` prefix, including GET translation list/detail routes and the nested authoring health route. The Hebrew vowel-variant router independently applies the same sandbox-token requirement. This shared token is not end-user identity, and the inspected translation handlers do not enforce owner authorization. The legacy Flask authoring surface also has an ownership gap: `current_translation()` selects by translation ID without checking the signed-in user's authorization. These write surfaces must remain non-public until a canonical identity and ownership model is implemented and tested.
+A critical clarification from direct source inspection (2026-11-08, SUPERSEDED 2026-11-12 — see the current-status section): the Express router applied the sandbox-token middleware to the entire `/api/bible/*` prefix, including GET translation list/detail routes and the nested authoring health route. The Hebrew vowel-variant router independently applied the same sandbox-token requirement. That shared token was not end-user identity, and the inspected translation handlers did not enforce owner authorization. The legacy Flask authoring surface also had an ownership gap: `current_translation()` selected by translation ID without checking the signed-in user's authorization. The 2026-11-09/12 merges implemented the identity and ownership model on both surfaces (Express: verified Flask-issued HS256 tokens plus owner scoping; Flask: route ownership enforcement in bible-project), so this paragraph is retained as the historical gap record, not current behavior.
 
 
 ## Current portable frontend decision — 2026-11-08
@@ -368,3 +368,22 @@ This is code-level host configurability only. The live Lampy environment was not
 
 
 Identity and translation-ownership findings and the recommended authorization model are documented in [Identity and Authorization](identity-and-authorization.md). This is a design recommendation, not an implemented or approved public-account policy.
+
+## Current status — 2026-11-14 (diagram maintenance; supersedes the 2026-11-08/09 status above)
+
+This section records what changed on `main` between the previous observed commit `ac66891d` (2026-11-08) and HEAD `cbafdb4d` (2026-11-12); 55 commits were reviewed. Where it conflicts with the dated historical sections above, this section governs.
+
+**Identity and authoring are implemented on `main`.**
+
+- The Express API now verifies short-lived Flask-issued HS256 identity tokens (five-minute expiry; issuer, audience, signature, expiry, and account subject verified server-side) and derives translation ownership solely from the verified token subject — the client does not submit an owner ID (commits 2a8abbdc, 418d8922; model in `docs/identity-and-authorization.md`, 983b726d).
+- Translation reads and writes under `/api/bible/*` are owner-scoped; built-in KJV (ID 1) and Young's Literal (ID 2) translations are public/read-only (0b94a05e, 92cc76f4). The translation-authoring surface — translation CRUD, word choices, Other options, and lemma defaults, with duplicate-option, cap, and lemma validation — merged in PR #10 (5c74e59f) with its contract documented in PR #11 (127ea8c9): staged contract commits 191d9d2d, 8cd4c39d, e15012ff (2026-11-09).
+- Cross-origin access is an explicit origin allowlist; the wildcard CORS dependency was removed (7512b618, 70c98dc2). Authenticated Bible API responses are marked private and `no-store` so shared and service-worker caches never store them (b790b88e, d188014a).
+- The PWA authoring flow contract is JSON login against the Flask account service plus the token exchange above (8dc0a98a, cfb8f4d3 — the live word-ID phrase-order endpoint is a bible-project Flask route; this repo's contract mirrors it).
+
+**Deployment and verification (per repo records at HEAD).**
+
+- README at HEAD states the checked-in API exposes the health endpoint, the translation-authoring routes, and the Hebrew vowel-variant routes; the vowel-variant routes were verified live on Lampy against the isolated shadow database on 2026-11-12 (45 of 45 checks; `docs/verification/2026-11-12-shadow-api/`).
+- The API server is deployed on Lampy under Supervisor (`bible-app-api`, port 8799, Apache `/api/` reverse proxy) from a checkout of this repository (2026-11-05 deployment log, source commit 8acc7c33; the deployed checkout can lag `main`). A redeploy addendum (cbafdb4d, 2026-11-12) links the deployment commit, targets, and results for the current cycle.
+- The Drizzle schema still has no application tables, and the `build-your-translation` Vite frontend remains a prototype with a placeholder home route (README at HEAD) — the working reader client remains BibleApp-pwa. Do not read the authoring merges as a completed end-user workflow: the PWA-side account integration and production enablement are tracked as separate follow-ups in BibleApp-pwa's own architecture doc.
+
+**Grounding.** OBSERVED: commit list 2026-11-08…12 via the GitHub connector (55 commits since the 2026-11-07 diagram watermark df6ec60c); `README.md` at HEAD cbafdb4d (implementation status, workspace layout, deployment-established note); `docs/identity-and-authorization.md` present at HEAD (11,983 B); `docs/bibleapp-lampy-deployment-log.md` (2026-11-05, Supervisor program, port 8799, Apache proxy). INFERRED: none for the merge/enforcement facts above — each is the subject of its commit; deployment currency of the authoring routes specifically is stated only as far as the redeploy addendum's existence and the README's checked-in-API wording establish.
