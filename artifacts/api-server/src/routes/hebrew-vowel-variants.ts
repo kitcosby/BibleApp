@@ -1,3 +1,30 @@
+/**
+ * Read-only API for the Hebrew/Aramaic vowel-only orthographic-variant
+ * candidate dataset.
+ *
+ * Mounted by routes/index.ts at /lexicon/hebrew-vowel-variants; app.ts adds
+ * the /api prefix. Every request is therefore under
+ * /api/lexicon/hebrew-vowel-variants and must present the server-side
+ * x-sandbox-token. This is a separate authorization boundary from the
+ * Flask-issued user identity used by /api/bible authoring routes.
+ *
+ * Routes:
+ * - GET /by-word/:wordId — find the candidate group, if any, for a corpus word.
+ * - GET /:variantGroupId — return the group's member forms and lexical/root
+ *   form metadata.
+ * - GET /:variantGroupId/members/:rootId/:rootFormSeq/:vowelSeq/occurrences
+ *   — return paginated corpus occurrences of one member form.
+ *
+ * Before serving data, ensureValidatedSnapshot() checks the pinned algorithm,
+ * normalization form, source snapshot, expected row counts, referential
+ * integrity, language flags, and group/member invariants. The successful
+ * validation promise is reused for a short in-process interval.
+ *
+ * The relation is strictly orthographic: membership does not establish
+ * lexical identity, morphological equivalence, or semantic equivalence.
+ * All endpoints read from the dedicated Hebrew-variant database pool; this
+ * module contains no write operation.
+ */
 import { Router, type IRouter, type Request, type Response, type NextFunction } from "express";
 import { timingSafeEqual } from "node:crypto";
 import type { QueryResultRow } from "pg";
@@ -14,6 +41,7 @@ const EXPECTED = {
 const RELATION = "vowel-only-orthographic-variant";
 const INTERPRETIVE_LIMIT = "Orthographic relation only; lexical identity, morphology equivalence, and meaning are not adjudicated.";
 
+/** Enforce the dedicated server-side token boundary for every route here. */
 function requireSandboxToken(req: Request, res: Response, next: NextFunction) {
   const expected = process.env.BIBLE_APP_SANDBOX_TOKEN;
   const supplied = req.header("x-sandbox-token");
@@ -31,19 +59,23 @@ function requireSandboxToken(req: Request, res: Response, next: NextFunction) {
 }
 router.use(requireSandboxToken);
 
+/** Parse a positive base-10 integer without accepting unsafe JS integers. */
 function positiveSafeInteger(value: string | undefined): number | null {
   if (!value || !/^[1-9]\d*$/.test(value)) return null;
   const parsed = Number(value);
   return Number.isSafeInteger(parsed) ? parsed : null;
 }
+/** Convert a database value to a non-negative safe integer or fail closed. */
 function safeNumber(value: unknown): number {
   const parsed = typeof value === "number" ? value : Number(value);
   if (!Number.isSafeInteger(parsed) || parsed < 0) throw new Error("Unsafe database integer");
   return parsed;
 }
+/** Convert the corpus language flag to the API's stable language label. */
 function language(isAramaic: boolean): "hebrew" | "aramaic" {
   return isAramaic ? "aramaic" : "hebrew";
 }
+/** Accept only the boolean/0-or-1 representations used by the database driver. */
 function isAramaicValue(value: unknown): boolean {
   if (value === true || value === 1 || value === "1") return true;
   if (value === false || value === 0 || value === "0") return false;
@@ -56,9 +88,11 @@ type CursorPayload = {
   vowelSeq: number;
   lastWordId: number;
 };
+/** Encode the ordered-pagination position as an opaque base64url cursor. */
 function encodeCursor(payload: CursorPayload): string {
   return Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
 }
+/** Decode and validate a cursor, distinguishing absence from malformed input. */
 function decodeCursor(value: unknown): CursorPayload | null | "invalid" {
   if (value === undefined) return null;
   if (typeof value !== "string" || value.length > 160 || !/^[A-Za-z0-9_-]+$/.test(value)) return "invalid";
@@ -75,6 +109,7 @@ function decodeCursor(value: unknown): CursorPayload | null | "invalid" {
     return "invalid";
   }
 }
+/** Attach source/version provenance to every successful dataset response. */
 function datasetFields(row: QueryResultRow) {
   return {
     algorithmVersion: row.algorithm_version,
@@ -86,6 +121,12 @@ function datasetFields(row: QueryResultRow) {
 
 let validationPromise: Promise<void> | undefined;
 let validationExpiresAt = 0;
+/**
+ * Verify the configured shadow snapshot against pinned dataset invariants.
+ * Concurrent callers share the in-flight promise; a successful validation
+ * is reused for 30 seconds. Any failed check clears the cache and blocks data
+ * responses until a later request can validate successfully.
+ */
 async function ensureValidatedSnapshot(): Promise<void> {
   if (!hebrewVariantPool) throw new Error("Variant database is not configured");
   if (validationPromise && Date.now() < validationExpiresAt) return validationPromise;
@@ -150,6 +191,7 @@ async function ensureValidatedSnapshot(): Promise<void> {
     throw error;
   }
 }
+/** Log internal detail, but return a bounded public error without SQL data. */
 function databaseFailure(res: Response, error: unknown) {
   logger.error({ err: error }, "Hebrew vowel-variant request failed");
   const code = typeof error === "object" && error !== null && "code" in error
@@ -164,6 +206,7 @@ function databaseFailure(res: Response, error: unknown) {
   });
 }
 
+// Resolve a corpus word to zero or one candidate group; ungrouped words return { group: null }.
 router.get("/by-word/:wordId", async (req, res) => {
   const wordId = positiveSafeInteger(req.params.wordId);
   if (wordId === null) { res.status(400).json({ error: "Invalid wordId" }); return; }
@@ -195,6 +238,7 @@ router.get("/by-word/:wordId", async (req, res) => {
   } catch (error) { databaseFailure(res, error); }
 });
 
+// Page through occurrences of one member key using word_id as a stable cursor order.
 router.get("/:variantGroupId/members/:rootId/:rootFormSeq/:vowelSeq/occurrences", async (req, res) => {
   const groupId=positiveSafeInteger(req.params.variantGroupId);
   const rootId=positiveSafeInteger(req.params.rootId);
@@ -260,6 +304,7 @@ router.get("/:variantGroupId/members/:rootId/:rootFormSeq/:vowelSeq/occurrences"
   } catch(error) {databaseFailure(res,error);}
 });
 
+// Return the candidate group's forms and lexical/root-form metadata, not a meaning judgment.
 router.get("/:variantGroupId", async (req,res)=>{
   const groupId=positiveSafeInteger(req.params.variantGroupId);
   if(groupId===null){res.status(400).json({error:"Invalid variantGroupId"});return;}
