@@ -1,8 +1,8 @@
 # BibleApp — Architecture and Runtime Boundary
 
-**Status date:** 2026-11-14  
-**Repository:** `kitcosby/BibleApp`  
-**Observed main commit:** `cbafdb4d48a749dfa4a5d1f818f3a0ba8b4a76e2`
+**Status date:** 2026-11-14; **diagram rebuild 2026-12-19** (level-0 context diagram, deployment topology, two-database truth, MCP gateway, Ollama / variant-search system, and forum added; stale sandbox-token text in the API-boundaries section corrected — see the Context diagram section below)
+**Repository:** `kitcosby/BibleApp`
+**Observed main commit:** `cbafdb4d48a749dfa4a5d1f818f3a0ba8b4a76e2` (2026-11-14 status); diagram-rebuild grounding: SAD-BIBLE-001 (2026-12-18)
 
 **Security follow-up — 2026-11-09, RESOLVED 2026-11-12 (see the 2026-11-14 current-status section at the end):** Draft [PR #9](https://github.com/kitcosby/BibleApp/pull/9) staged a Flask-issued, five-minute HS256 bearer identity for Express, exact-origin CORS, and owner-filtered translation reads/writes. Its Flask issuer is in [bible-project PR #15](https://github.com/kitcosby/bible-project/pull/15); Flask login hardening and Flask route ownership are in PRs #13 and #14. At the time those were unmerged source changes only, and the deployed/main behavior remained the sandbox-token baseline described in the historical observations below. The chain has since merged to `main` (implementation commits 2026-11-09; PRs #10, #11, and #12 on 2026-11-12), superseding the sandbox-token baseline for the authoring surface.
 
@@ -22,6 +22,102 @@ As of this status date:
 - The existing Bible corpus/API service and BibleApp PWA remain separate from this Vercel scaffold. The PWA already consumes Lampy-hosted services; the Vercel frontend has not yet been wired to replace or duplicate that working experience.
 
 **Target architectural rule (confirmed by Kit, 2026-11-08):** BibleApp's core must be deployable on a web server other than Lampy, with its own portable application/API runtime and database dependencies. The forum/comment system is the deliberate exception: it remains on Lampy, and BibleApp integrates with it through a documented, replaceable forum adapter. Lampy must not remain a hidden dependency for Bible text, lexical data, morphology, alignments, variant lookups, or translation-authoring operations. Vercel is one possible frontend host, not an architectural requirement. Do not expose database credentials or backend secrets to browsers or frontend builds.
+
+## Context diagram
+
+**This is the single level-0 context diagram for BibleApp as of 2026-12-19.** It states the system's actual external actors and flows now. The four flowcharts under "Current request/data flows" below are partial views of different status — they are kept, with their status labelled in the table after this diagram, and no reader needs to reconcile them unaided: where they conflict with this diagram, this diagram governs.
+
+Build-order note: this repo's document carries no ERD; the DFD-level material (the deployment-topology diagram in "Deployment topology" below, and the existing request/data flowcharts) was rebuilt before this context level, per the ERD → DFD → context build order.
+
+```mermaid
+flowchart TB
+  READER["Reader (public)"]
+  AUTHOR["Authoring user — BibleApp PWA"]
+  KIT["Kit Cosby — owner / operator"]
+  LANES["External AI lanes — GPT, Gemini, Grok, Gwen / Dee"]
+  VERCEL["Vercel — static hosting: Vite scaffold + BibleApp PWA shell"]
+  GH["GitHub — kitcosby/BibleApp + records repos"]
+
+  subgraph SYS["BibleApp system — Lampy host (tailnet node lampy)"]
+    APACHE["Apache reverse proxy — /bible → :5057, /api/ → :8799, /app → :8000"]
+    FLASK["Flask corpus + account service — app_v2.py, prod :5057 (see Deployment topology for staging :5058 / debug :5059)"]
+    EXPRESS["Express API — :8799, Supervisor bible-app-api"]
+    FORUM["Forum — custom Flask, :8000 (Lampy-only exception, live)"]
+    PGB[("PostgreSQL: bible — live corpus, authoritative for what readers see, AHEAD of SQLite")]
+    PGA[("PostgreSQL: bible_app — accounts / translations")]
+    SHADOW[("PostgreSQL: bible_hebrew_variant_shadow_20261107 — read-only shadow")]
+    VSDB[("PostgreSQL: variant-search vector DB — Flask /api/search/variants, optional by design")]
+  end
+
+  SQLITE[("SQLite: bible_v2.db — curation / build store (local working tree), authoritative for curation state; gitignored, never shipped")]
+
+  GW["MCP gateway — v2.1.0, 35 tools, privilege tiers Full / Data / Read-only"]
+  OLLAMA["Ollama — 127.0.0.1:11434, nomic-embed-text"]
+
+  READER -->|"public corpus reads — KJV (ID 1) / YLT (ID 2) public read-only"| VERCEL
+  VERCEL -->|"static shell"| READER
+  AUTHOR -->|"JSON login / signup (Flask account authority)"| APACHE
+  APACHE --> FLASK
+  APACHE --> EXPRESS
+  APACHE --> FORUM
+  FLASK -->|"issues 5-minute HS256 identity token — issuer / audience / subject"| AUTHOR
+  AUTHOR -->|"Bearer HS256 token — Express verifies issuer, audience, signature, expiry, subject; translation reads/writes owner-scoped"| EXPRESS
+  EXPRESS --> PGA
+  EXPRESS -->|"read-only pool"| SHADOW
+  FLASK --> PGB
+  FLASK --> PGA
+  FLASK -->|"passage search /api/search — query embedding"| OLLAMA
+  FLASK -->|"Hebrew variant search /api/search/variants"| VSDB
+  READER -->|"forum pages /app — live"| FORUM
+  LANES -->|"agent-facing tool calls under privilege tiers"| GW
+  GW -->|"Lampy data — PG bible"| PGB
+  GW -->|"Lampy data — PG bible_app"| PGA
+  SQLITE -->|"insert-only, per-subsystem ships only — generic sync companion REFUSES bible outright"| PGB
+  KIT -->|"corpus changes as records — branch → PR → merge, never the DB file"| GH
+  GH -->|"source / records clones"| FLASK
+```
+
+Reading notes for the context diagram:
+
+- **Identity / authoring (implemented on `main` 2026-11-09/12):** Flask is the account authority and issues a five-minute HS256 identity token; Express verifies issuer, audience, signature, expiry, and subject, and owner-scopes translation reads/writes from the verified subject. KJV (translation ID 1) and YLT (ID 2) are public read-only. The pre-2026-11-12 sandbox-token gate is superseded for translation authoring; the separate Hebrew-variant route family still uses its server-side sandbox token and remains internal-only (see "API and database boundaries").
+- **Two-database truth:** SQLite `bible_v2.db` is authoritative for curation state; PostgreSQL is authoritative for what readers see and is **ahead** of SQLite for the corpus. Ships are insert-only and per-subsystem; the generic SQLite→PG sync companion refuses bible outright; corpus changes reach GitHub as records via branch → PR → merge — the database file is never shipped.
+- **Missing-system additions:** the MCP gateway (the agent-facing surface for external AI lanes, under privilege tiers), the live forum on `/app`, Ollama, and the dedicated variant-search PostgreSQL vector database are all external/adjacent systems in this diagram; earlier partial diagrams omitted some or all of them.
+- PostgreSQL remains localhost-bound on Lampy and is never exposed directly to Vercel or browsers — unchanged from the earlier diagrams, which were correct on that point.
+
+### Status of the existing partial diagrams
+
+| Diagram (under "Current request/data flows" / target sections) | Status |
+|---|---|
+| "What is deployed by the observed Vercel project" | **Deployed** — Vercel static Vite build only; no Express process is started by that build. Still current for the scaffold. |
+| "Existing Lampy backend boundary" | **Current (backend, partial)** — Express (Apache `/api/` → :8799), Flask corpus (Apache `/bible` → :5057), and the three separate PostgreSQL pools (`bible` / `bible_app` / `bible_hebrew_variant_shadow_20261107`) are correct as drawn, and PostgreSQL is correctly localhost-bound / never exposed to Vercel or browsers. It omits the live forum (Apache `/app` → :8000, which the routing table below lists correctly), the gateway, Ollama, the variant-search DB, the SQLite store, and the HS256 flow — all supplied by the context diagram above. |
+| "Intended frontend integration" | **Superseded for the PWA authoring flow; still true for the placeholder Vite scaffold.** The dotted frontend→Lampy-ingress link ("not yet wired") was implemented for the PWA authoring flow on `main` 2026-11-09/12 (JSON login + HS256 token exchange); the Vite scaffold's `App.tsx` remains a placeholder and is still not wired. |
+| "Target service boundary" (portable core with Lampy forum integration) | **Target** — a confirmed direction (Kit, 2026-11-08), not the current deployment. The forum remains the Lampy-only exception in both the current and target pictures. |
+
+## Deployment topology
+
+DFD-level cascade of the context diagram: the Flask corpus service is not one undifferentiated node. One `app_v2.py` file serves three instances; production changes are gate-only since 2026-12-18.
+
+```mermaid
+flowchart TB
+  GATE["deploy_gate.py — rad-pipeline tools/ — mandatory verify-deploy-verify path for production app_v2.py (and gateway.py) changes since 2026-12-18"]
+  SUP["Supervisor on Lampy"]
+  APACHE2["Apache — /bible → prod :5057, /app → forum :8000, /api/ → Express :8799"]
+  PROD["bible — prod, :5057 — /opt/bible/website/app_v2.py"]
+  STAGE["bible-staging — staging, :5058 — separate file copy, same source"]
+  DEBUG["bible-debug — debug, :5059 — SHARES the prod file: a debug deploy swaps the shared prod file and restarts only bible-debug"]
+  EXPRESS2["bible-app-api — Express API, :8799"]
+  FORUM2["Forum Flask — :8000"]
+
+  GATE -->|"production deploy"| PROD
+  SUP --> PROD
+  SUP --> STAGE
+  SUP --> DEBUG
+  SUP --> EXPRESS2
+  SUP --> FORUM2
+  APACHE2 --> PROD
+  APACHE2 --> EXPRESS2
+  APACHE2 --> FORUM2
+```
 
 ## Runtime and repository inventory
 
@@ -179,7 +275,7 @@ Observed in the monorepo source:
 - GET /api/healthz is a process health route.
 - /api/bible/* translation-authoring routes use the legacy DATABASE_URL pool from lib/db and the pre-existing bible_app schema.
 - /api/lexicon/hebrew-vowel-variants/* uses a separate HEBREW_VARIANT_DATABASE_URL pool to the validated Hebrew-variant shadow database. It is read-only, max five connections, with bounded timeouts and read-only transaction defaults.
-- The API currently uses a sandbox-token gate, not production user authentication. Do not expose this service publicly until identity, per-user authorization, ownership enforcement, and security review are complete.
+- *(Historical observation, 2026-11-08 — superseded 2026-11-12:)* the API then used a sandbox-token gate, not production user authentication. That baseline was superseded for translation authoring by the Flask-issued five-minute HS256 identity model merged 2026-11-09/12 (see the Context diagram and the 2026-11-14 current-status section). The Hebrew-variant route family still uses its server-side sandbox token and remains internal-only.
 - The Express API does **not** currently replace the Flask corpus API. Treating it as the only backend would omit the core read/search routes used by the existing PWA.
 
 
@@ -245,17 +341,19 @@ A non-Lampy staging deployment is not portable until all of these pass with Lamp
 - Express application mounts its router under `/api`.
 - API server entry point requires `PORT` and listens on `127.0.0.1`; the current Lampy deployment is a separate long-running service behind the Lampy ingress.
 - `/api/healthz` is the application health route.
-- `/api/bible/*` contains translation-authoring routes. Mutating operations require `BIBLE_APP_SANDBOX_TOKEN`; the legacy DB pool is imported from `@workspace/db`.
-- `/api/lexicon/hebrew-vowel-variants/*` is mounted separately and uses its own explicit sandbox-token authorization and dedicated read-only pool.
+- `/api/bible/*` contains translation-authoring routes. **Current model (merged 2026-11-09/12, superseding the pre-2026-11-12 sandbox-token baseline stated here in earlier revisions):** operations require a Flask-issued five-minute HS256 identity token; Express verifies issuer, audience, signature, expiry, and subject, and owner-scopes translation reads/writes from the verified subject. KJV (ID 1) / YLT (ID 2) are public read-only. The legacy DB pool is imported from `@workspace/db`.
+- `/api/lexicon/hebrew-vowel-variants/*` is mounted separately and still uses its own explicit server-side sandbox-token authorization and dedicated read-only pool; that route family remains internal-only and was not part of the HS256 authoring change.
 - The Hebrew variant pool reads `HEBREW_VARIANT_DATABASE_URL`, has a maximum of five connections, bounded connection/query timeouts, and PostgreSQL read-only transaction defaults. It must not be conflated with `DATABASE_URL`.
 
 ### Database ownership
 
 | Database | Authority / purpose | Connection boundary |
 |---|---|---|
-| `bible` | Canonical corpus and linguistic data | Lampy corpus service; do not connect from the Vercel frontend |
+| `bible` | Canonical corpus and linguistic data — live serving store, authoritative for what readers see, and **ahead** of SQLite for the corpus | Lampy corpus service; do not connect from the Vercel frontend |
 | `bible_app` | Existing translation-authoring data | Express legacy pool via `DATABASE_URL` |
 | `bible_hebrew_variant_shadow_20261107` | Validated Hebrew vowel-variant shadow tables | Express dedicated pool via `HEBREW_VARIANT_DATABASE_URL`; read-only |
+| Variant-search vector DB (PostgreSQL) | Dedicated vector database for Flask `/api/search/variants` (Hebrew spelling-variant embeddings); a second, distinct system from the Express shadow DB above; optional by design — that endpoint errors explicitly when it is not configured, while passage search continues | Flask service only, via its variant-search database URL |
+| `bible_v2.db` (SQLite) | Curation / build store — authoritative for curation state. Ships to PostgreSQL are insert-only and per-subsystem; the generic sync companion refuses bible outright; the file is gitignored and corpus changes ship as records via branch → PR → merge, never as the DB file | Local curation working tree; never a reader-facing store |
 
 Never put database URLs, passwords, sandbox tokens, or other secrets in Git, frontend build variables, browser bundles, project documentation, or logs. Browser code may receive only public API base URLs and appropriately scoped short-lived/user credentials where designed.
 
